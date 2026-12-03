@@ -7,6 +7,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_AGENTS } from './adapters/presets.js';
+import { createMemoryStore } from './memory.js';
 
 export const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const DATA_DIR = path.resolve(process.env.AGENT_HUB_DATA || path.join(ROOT_DIR, 'data'));
@@ -17,6 +18,7 @@ const AGENTS_FILE = path.join(DATA_DIR, 'agents.json');
 
 fs.mkdirSync(SESSIONS_DIR, { recursive: true });
 fs.mkdirSync(WORKSPACES_DIR, { recursive: true });
+const memory = createMemoryStore(DATA_DIR);
 
 export function newId(prefix = '') {
   return prefix + crypto.randomBytes(6).toString('hex');
@@ -192,6 +194,15 @@ async function writeSession(session) {
   // Deleted while it was being written: do not bring it back.
   if (!sessions.has(session.id)) return fs.promises.rm(tmp, { force: true });
   fs.renameSync(tmp, file);
+  memory.checkpoint(session).catch((err) => console.warn(`[memory] checkpoint ${session.id}: ${err.message}`));
+}
+
+export function checkpointMemory(session, options = {}) {
+  return memory.checkpoint(session, { force: true, ...options });
+}
+
+export function latestMemory(sessionId) {
+  return memory.latest(sessionId);
 }
 
 // JSON of `obj` without holding the event loop: the list under `key`

@@ -31,6 +31,9 @@ const IDLE_FOLLOW_MS = 15 * 60_000;
 const MAX_IMAGE_URL = 600_000; // history images larger than this become a placeholder
 // How often a message waiting to cut in (插隊) is offered to Kimi again.
 const CUT_IN_RETRY_MS = 2000;
+// Give Kimi's server stream a short chance to deliver a terminal frame.  If
+// it does not, the disk journal is authoritative and is replayed below.
+const MISSED_TERMINAL_GRACE_MS = 8_000;
 // How long an urgent message Kimi has taken in may wait for foreground work
 // before that work is moved to the background (Ctrl+B).
 const URGENT_DETACH_MS = 10_000 * (Number(process.env.AGENT_HUB_AUTOPAUSE_SCALE) || 1);
@@ -52,6 +55,15 @@ export async function ensureServer(machineId) {
 }
 
 const modelCache = new Map(); // machine id -> { at, models, defaultModel }
+const LEGACY_KIMI_MODEL_PREFIX = 'kimi-code/';
+const API_KEY_KIMI_MODEL_PREFIX = 'kimi-code-api/';
+
+function apiKeyModelFor(model, models = []) {
+  if (!model?.startsWith(LEGACY_KIMI_MODEL_PREFIX)) return null;
+  const replacement = `${API_KEY_KIMI_MODEL_PREFIX}${model.slice(LEGACY_KIMI_MODEL_PREFIX.length)}`;
+  return models.some((item) => item.id === replacement) ? replacement : null;
+}
+
 async function machineModels(machineId) {
   const c = modelCache.get(machineId);
   if (c && Date.now() - c.at < 60_000) return c;
@@ -59,7 +71,10 @@ async function machineModels(machineId) {
     machines.kimiApi(machineId, 'GET', '/api/v1/config').catch(() => ({})),
     machines.kimiApi(machineId, 'GET', '/api/v1/models'),
   ]);
-  const v = { at: Date.now(), defaultModel: config.default_model || '', models: (list.items || []).map(modelInfo) };
+  // Legacy OAuth aliases are intentionally hidden. Existing conversations are
+  // migrated to the matching API-key alias by applyDefaults() below.
+  const models = (list.items || []).map(modelInfo).filter((m) => !m.id.startsWith(LEGACY_KIMI_MODEL_PREFIX));
+  const v = { at: Date.now(), defaultModel: config.default_model || '', models };
   modelCache.set(machineId, v);
   // K3-256k is the default model in 設定 unless one was chosen (once).
   store.migrateSettings('model-k3-256k', (d) => {
@@ -231,10 +246,16 @@ class Mirror {
   // thinking and permission from 設定 (plan mode is left as it was).
   // Changed afterwards in the conversation, it stays changed.
   async applyDefaults() {
-    if (this.session.state.defaultsApplied || this.inTerminal()) return;
     const d = store.readSettings().defaults || {};
     const meta = this.session.meta || {};
     const change = {};
+    const migratedModel = apiKeyModelFor(meta.model, meta.models || []);
+    if (migratedModel) change.model = migratedModel;
+    if (this.inTerminal()) return;
+    if (this.session.state.defaultsApplied) {
+      if (change.model) await this.configure(change).catch((err) => console.warn(`[kimi] provider migration for ${this.session.id}: ${err.message}`));
+      return;
+    }
     const model = d.model && (meta.models || []).find((x) => x.id === d.model);
     if (model && meta.model !== d.model) change.model = d.model;
     const efforts = (model || (meta.models || []).find((x) => x.id === meta.model))?.efforts || [];
@@ -254,6 +275,42 @@ class Mirror {
 
   busy() {
     return ['running', 'awaiting_permission'].includes(this.session.status) || this.queue().length > 0 || (this.tuiPending?.length ?? 0) > 0;
+  }
+
+  // A user message after the newest turn_end means the Hub saw the prompt but
+  // never saw that turn finish.  This can happen when Kimi's WebSocket drops
+  // frames while the bridge's disk watcher has already advanced its offset.
+  unclosedUser() {
+    let lastUser = null;
+    let lastEnd = -1;
+    for (let i = 0; i < this.session.events.length; i++) {
+      const ev = this.session.events[i];
+      if (ev.type === 'user') lastUser = { ev, index: i };
+      else if (ev.type === 'turn_end') lastEnd = i;
+    }
+    return lastUser && lastUser.index > lastEnd ? lastUser.ev : null;
+  }
+
+  // Rebuild from Kimi's journal when the machine says a turn is terminal but
+  // the Hub transcript still ends with an unanswered user message.
+  scheduleMissedTerminalCatchUp(entry) {
+    const user = this.unclosedUser();
+    if (!user || entry?.busy || !entry?.lastTurn || (entry.updatedAt || 0) < user.ts) return;
+    if (this.catchUpTimer || this.attaching) return;
+    const delay = Math.max(250, MISSED_TERMINAL_GRACE_MS - (now() - user.ts));
+    this.catchUpTimer = setTimeout(async () => {
+      this.catchUpTimer = null;
+      const current = this.entry();
+      const pending = this.unclosedUser();
+      if (!pending || current?.busy || !current?.lastTurn || (current.updatedAt || 0) < pending.ts) return;
+      try {
+        this.live = false;
+        await this.ensureLive();
+      } catch (err) {
+        console.warn(`[kimi] terminal catch up ${this.session.id} failed: ${err.message}`);
+      }
+    }, delay);
+    this.catchUpTimer.unref?.();
   }
 
   // Stop following a conversation nobody is looking at (frees the machine
@@ -1297,6 +1354,7 @@ machines.onSessionChange((machineId, entry) => {
   const m = sid && mirrors.get(sid);
   if (!m) return;
   m.meta({ owner: entry.owner || null, controllable: entry.controllable ?? null, guess: Boolean(entry.guess) });
+  m.scheduleMissedTerminalCatchUp(entry);
   // The bridge's session list is authoritative even when a streamed
   // event.session.work_changed frame was missed. Without this reconciliation
   // a completed Kimi turn can leave the Hub session permanently "running":
@@ -1316,6 +1374,7 @@ machines.onSessionChange((machineId, entry) => {
 
 export function dispose(session) {
   clearInterval(mirrors.get(session.id)?.cutInTimer);
+  clearTimeout(mirrors.get(session.id)?.catchUpTimer);
   mirrors.delete(session.id);
   byKimi.delete(`${session.machineId}:${session.kimiSessionId}`);
   machines.rpc(session.machineId, 'kimi.unsubscribe', { sessionIds: [session.kimiSessionId] }).catch(() => {});

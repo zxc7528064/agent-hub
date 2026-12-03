@@ -420,10 +420,18 @@ export function startTurn(session, text, opts) {
   if (adapter?.live) {
     const why = adapter.cannotSend?.(session);
     if (why) throw Object.assign(new Error(why), { status: 409 });
-    adapter.send(session, promptWithUploads(text, opts?.files), opts).catch((err) => {
-      emit(session, { type: 'error', text: err.message });
-      setStatus(session, 'idle');
-    });
+    adapter
+      .send(session, promptWithUploads(text, opts?.files), opts)
+      .then((result) => {
+        if (result?.ok === false) {
+          emit(session, { type: 'error', text: result.error || 'Kimi 沒有收到訊息' });
+          setStatus(session, 'error');
+        }
+      })
+      .catch((err) => {
+        emit(session, { type: 'error', text: err.message });
+        setStatus(session, 'error');
+      });
     return;
   }
   if (running.has(session.id)) throw Object.assign(new Error('這個 session 正在執行中'), { status: 409 });
@@ -480,6 +488,7 @@ export async function configure(session, change) {
 
 // Slash commands that map to agent actions (/compact, /undo, /fork, skills…).
 export async function command(session, name, args) {
+  if (name === 'compact') await store.checkpointMemory(session, { reason: 'pre_compaction' });
   const adapter = adapterFor(session);
   if (!adapter?.command) throw Object.assign(new Error('這個對話不支援指令'), { status: 400 });
   const r = (await adapter.command(session, name, args)) || {};

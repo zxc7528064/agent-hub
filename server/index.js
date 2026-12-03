@@ -260,6 +260,17 @@ app.post('/api/sessions/:id/viewing', wrap((req) => {
   if (s.kimiSessionId) kimiRemote.view(s);
 }));
 
+// Durable local memory: immutable checkpoints plus a compact handoff context.
+app.get('/api/sessions/:id/memory', wrap((req) => {
+  mustSession(req.params.id);
+  return store.latestMemory(req.params.id) || { checkpoint: null, handoff: '' };
+}));
+
+app.post('/api/sessions/:id/memory/checkpoint', wrap(async (req) => {
+  const s = mustSession(req.params.id);
+  return store.checkpointMemory(s, { reason: String(req.body?.reason || 'manual').slice(0, 80) });
+}));
+
 app.patch('/api/sessions/:id', wrap((req) => {
   const s = mustSession(req.params.id);
   const { title, permissionMode } = req.body || {};
